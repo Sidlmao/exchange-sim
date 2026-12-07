@@ -3,6 +3,8 @@ name = "exsim"
 version = "0.1.0"
 description = "A deterministic limit-order-book exchange simulator with a trading-bot competition."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi>=0.115",

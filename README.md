@@ -181,3 +181,7 @@ CI (GitHub Actions) runs lint, types and tests on pushes to `main` and on pull r
 - [DECISIONS.md](DECISIONS.md): every non-obvious design decision, the alternatives
   rejected, and the bugs that review found along the way.
 - [docs/PROTOCOL.md](docs/PROTOCOL.md): the wire protocol.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
