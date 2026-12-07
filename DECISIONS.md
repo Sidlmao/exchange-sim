@@ -179,3 +179,239 @@ quantity) is something a client can legitimately send, so it is a market event w
 code. The checks cost four type comparisons per order. The read-only queries (`get_order`,
 `orders_of`, `resting_orders`, `open_quantity`) check their arguments the same way: a raw
 `"buy"` passed to `resting_orders` used to silently return the asks.
+
+---
+
+## Protocol and server
+
+### D10. Wire format: 4-byte length prefix + JSON object
+
+**Chosen:** `uint32` big-endian length, then a UTF-8 JSON object. Max frame 64 KiB.
+
+**Rejected:**
+- *Newline-delimited JSON.* Simpler, but the reader must scan for the delimiter, and a
+  client that never sends a newline makes the server buffer without bound unless a separate
+  limit is added. A length prefix gives the size up front, so oversize frames are refused
+  from the 4-byte header alone, before any body is read.
+- *Binary (struct-packed / SBE / FIX).* Much smaller and faster to parse, and what real
+  venues use for market data. But bots would need a codec to say anything, and messages
+  would be unreadable in a packet capture. For a competition where bots are ~30 lines of
+  Python, readability wins. The framing layer is separate from message encoding, so the body
+  format could be swapped without touching the server loop.
+- *WebSocket / HTTP.* Adds a handshake, masking, and a dependency for no benefit between
+  processes on one machine.
+
+### D11. Strict schema validation from dataclass annotations
+
+**Chosen:** each message is a frozen dataclass. `parse_*_message` walks its fields and
+checks every value against the annotation: `type(v) is int` (rejects `true` and `5.0`),
+ranges and patterns from field metadata, enums by value, unknown fields rejected. Errors name
+the field (`"quantity: must be between 1 and 1000000"`) and carry `client_order_id` when it
+could be read, so the bot can tie the reject to its order.
+
+**Rejected:** *pydantic* (is installed via FastAPI, but its default "lax" mode coerces `"5"`
+to `5` and `5.0` to `5`; strict mode works but hides the rules behind a framework), and
+*hand-written per-message validators* (the same checks repeated nine times, with drift
+between the docs and the code).
+
+**Why strict:** a lenient exchange teaches bots to send sloppy messages. Rejecting a typo'd
+field name catches a bot bug immediately, instead of an order silently going in with a
+default.
+
+### D12. Exchange logic is a pure, synchronous class; the server only moves bytes
+
+`Exchange` owns accounts, risk checks, client-to-engine id mapping, and turning engine
+events into messages. It returns an `Outbox` (a list of `(recipient, message)` pairs) and
+never touches a socket. `ExchangeServer` parses frames, calls `Exchange`, and enqueues the
+outbox.
+
+**Why:** every rule that moves money is tested synchronously, including a hypothesis state
+machine that drives random order flow (including orders outside the price band),
+disconnects, cancel-alls and session close/reopen through it and checks after every step:
+position limits, zero-sum position and cash, id-map consistency, contiguous market data
+`seq`, the per-order message lifecycle, and that the live mark equals the price of the last
+`trade` message the test itself observed. (It also
+asserts zero-sum P&L, but that holds for any mark; see D18 for why mark correctness needs
+its own tests.)
+Socket tests then only need to show that bytes get routed correctly.
+
+### D13. Concurrency model: one asyncio event loop, no locks
+
+**Chosen:** a single thread runs the event loop. Each connection has a reader task and a
+writer task. The reader parses a frame and calls `Exchange.handle()`, which is synchronous
+and never awaits, so each message is processed atomically. The order in which the loop runs
+handlers is the exchange's sequencing.
+
+**Rejected:**
+- *Thread per client + a lock around the engine.* The GIL already serialises Python
+  bytecode, so threads add lock overhead and context switches but no parallelism for this
+  CPU-bound work. Lock ordering bugs become possible.
+- *A single "sequencer" task fed by an `asyncio.Queue` from all readers.* This is closer to
+  how real matching engines are built (one input journal, one consumer). In one asyncio
+  process it adds a queue hop per message and buys nothing, because calling
+  `Exchange.handle()` inline is already serialised. It would be the right shape if the engine
+  moved to its own process or core.
+- *multiprocessing.* Would need the book to live in one process anyway; the IPC cost would
+  exceed the matching cost.
+
+**Fairness:** `StreamReader.readexactly()` returns without yielding when data is already
+buffered, so a bot pipelining thousands of orders could keep the loop to itself. The reader
+does `await asyncio.sleep(0)` before each frame, valid or not, so connections take turns (round robin).
+This costs one loop iteration per message; its effect on throughput is measured in
+BENCHMARKS.md.
+
+### D14. Bounded outbound buffers, conflated book updates; slow consumers are disconnected
+
+Each connection's outbound frames go into a bounded buffer (10,000 slots by default; a
+`deque` plus an `asyncio.Event`, see "Conflation" below). The writer task drains everything
+buffered into one `writelines()` and then one `drain()`, so bursts become a single syscall.
+If a bot stops reading, the kernel buffers fill, `drain()` blocks, the buffer fills, and the
+server drops that bot. (No `error` frame:
+the bot isn't reading, so it couldn't receive one; `slow_consumer` is a reserved code.)
+
+**Rejected:** *awaiting `drain()` inline in the matching path* (one stuck client would stall
+the exchange for everyone), and *unbounded queues* (one stuck client grows server memory
+without limit). Dropping the slow client matches what real venues do with market data
+connections that fall behind.
+
+**Conflation.** A review showed the first version let one bot get *others* disconnected
+for free: each place/cancel pair at the top of book broadcasts two `book` frames to every
+bot, so a flood of them filled any slightly slow bot's queue. Now, if the newest frame
+waiting for a client is a `book` update and another arrives, it **replaces** the waiting
+one. Only the latest top of book matters, so a client that falls behind sees fewer book
+updates (a gap in `seq`) rather than being dropped. Acks, fills, cancels and trades are
+never conflated, because each one carries information the bot needs. This is how real
+"conflated" market data feeds work. Conflation only merges *consecutive* book updates:
+trading interleaves `trade` and `book` messages, so trade flow still takes about two
+slots per trade per client. Filling a stalled bot's 10,000 slots that way costs the
+attacker thousands of real trades, so it is no longer free, which was the point. The outbound buffer became a `deque` plus an
+`asyncio.Event`, since `asyncio.Queue` can't replace its last item.
+
+Broadcast frames (book, trade) are encoded once and the same `bytes` object is queued for
+every client.
+
+A dropped slow consumer gets no `error` frame (its queue is full and it isn't reading), and
+its orders are cancelled *at the moment it is dropped*, inside the same dispatch, not later
+when its reader task wakes up. Otherwise other bots' messages already queued on the loop
+could trade against quotes the dropped bot can no longer manage.
+
+### D19. Teardown that a hostile peer can't stall
+
+The first review found that `stop()` could hang forever: a client that stops reading and
+then half-closes its socket left its writer blocked in `drain()`, and the connection had
+already been removed from the set `stop()` aborts. The rules now are:
+
+- A connection stays registered until its handler has completely finished, so `stop()` can
+  always find and abort it.
+- Graceful close gives the writer `close_timeout` (1 s) to flush, then aborts.
+- A cancelled or failed writer aborts the transport instead of awaiting `wait_closed()`,
+  which never completes while unsent data is buffered.
+
+Either of the first two fixes alone prevents the hang; a regression test reproduces it
+(it fills the server's write buffer for a non-reading client past the 64 KiB high-water
+mark, half-closes, and requires `stop()` to finish), and fails when both fixes are reverted.
+
+Related hardening from the same review: deeply nested JSON (`RecursionError` in the parser)
+is a normal invalid payload; client text echoed in errors is truncated, and frames are
+encoded with `ensure_ascii=False`, so a reply can't exceed the frame limit; only in-range
+`client_order_id`s are echoed; the fairness yield runs for invalid frames too (a client
+pipelining garbage used to stall the loop for ~65 ms per 9,000 frames); at most 256
+connections, of which at most 64 may be mid-handshake. When a 65th arrives, the **oldest**
+pending connection is evicted. The first version refused the newcomer instead, and review
+showed 16 idle sockets (reopened every 5 s) then locked out every bot, roster token or
+not, including at startup. Evicting the oldest flips that: a real bot sends `hello` at once
+and authenticates in well under a millisecond, so idle sockets are what get evicted. An
+attacker would have to sustain a flood of new connections faster than bots can say hello,
+which is a plain local denial of service and out of scope. A burst of *real* bots larger
+than the cap, connecting within one round trip, could evict each other; the cap is 64
+(well above any competition here) and the SDK retries briefly on `server_full` to cover
+it. **Not implemented:** an idle timeout for authenticated connections. A silent
+bot costs one socket and two idle tasks, which is acceptable for a local competition.
+
+### D15. Engine order ids internally, client order ids on the wire
+
+Bots choose `client_order_id`s (like FIX `ClOrdID`). The exchange keeps a two-way map per
+account for **live** orders only, so a bot's id space is its own and ids can be reused once
+an order is done. Requiring uniqueness only among live orders keeps memory bounded by open
+orders, not by session length. Late messages for a finished order cannot be confused with a
+new one using the same id, because TCP delivers in order and the old order's last message
+(`fill` with `remaining: 0`, or `cancelled`) is sent before the id is free.
+
+### D16. Pre-trade risk: worst-case position check
+
+**Chosen:** an order is rejected if
+`position + (resting quantity on that side) + (this order's quantity)` would exceed the
+limit in absolute value. Market orders count at full quantity.
+
+**Rejected:** *post-trade checks* (by then the limit is already breached; you can only
+liquidate), and *checking only current position* (a bot could rest 10x its limit and get
+filled on all of it).
+
+**Why:** if every resting order filled, the position would still be inside the limit, so the
+limit holds whatever the order of fills. The cost is conservatism: a market maker with
+position 0 and limit 100 can quote at most 100 on each side. The property test asserts
+`|position| <= limit` after every step of random flow.
+
+### D17. Cancel-on-disconnect, accounts that survive reconnects, and a closed roster
+
+Resting orders from a bot that disconnected would be stale quotes nobody manages, so they
+are cancelled when the connection ends (standard venue behaviour). Position and cash are
+*not* reset: a bot can't escape a losing position by reconnecting.
+
+Because accounts survive reconnects, a **name is an identity that controls money**. With one
+shared token, anyone holding it could log in as a disconnected rival and trade its account
+into a loss, squat a name before its owner connects, or create unlimited accounts. So:
+
+- `ExchangeConfig.bot_tokens` defines a **roster**: only listed names may connect, each with
+  its own token (compared in constant time). The competition runner generates a random
+  128-bit token per bot and passes it through the `EXSIM_TOKEN` environment variable, not
+  argv, because argv is visible to other local users via `ps`.
+- Without a roster, `max_accounts` (1,000) caps how many names can ever be created, and
+  `max_connections` (256) caps sockets. A competitor can't grow server memory without limit.
+
+### D18. Mark price: last trade while trading, VWAP of the last 200 units at close
+
+**Chosen:** while the session is open the mark is the **last trade price** (the configured
+reference price before the first trade). At close it is frozen at the **volume-weighted
+average price of the last `closing_vwap_volume` (200) units traded** (floor; the oldest
+trade in the window is weighted by the part of it that falls inside). If nothing traded in
+that session, the close uses the live mark: the last trade (possibly from an earlier
+session), else the reference price. Each `open_session` starts a fresh window. Limit orders must be within `price_band` (1,000 ticks = $10) of the current
+mark. Quotes never move the mark.
+
+This took three review rounds to get right, which is the most useful thing to know about it:
+
+1. *Mid whenever both sides are quoted*, argued as "any order that moves the mid can be
+   traded against, so moving it costs risk". False when one side is empty: a bot rested
+   `sell 1 @ $10,000,000`, nobody would buy it, and the closing mid jumped to ~$5M, turning
+   its short position into a ~$250M "profit".
+2. *Mid only if the spread is ≤ 100 ticks, plus a price band around the mark.* Stops the
+   far quote, but the next review found a bot could **walk** the mark with no counterparty
+   at all: keep leapfrogging its own bid and ask, every pair inside the spread cap and the
+   band, and the mid (and the band with it) follows. A probe moved the mark from $100 to
+   $298.50 in 800 messages.
+3. *Last trade / closing VWAP (current).* The underlying problem was that **quoting is free**:
+   any mark built from the book can be steered by one participant. A trade cannot be
+   produced alone: self-trade prevention (D4) blocks printing against yourself, and the
+   per-bot roster (D17) stops one competitor running two names. Moving the last trade means
+   actually buying higher (or selling lower) from someone else, which costs money. The
+   closing VWAP covers the last 200 *units*, so a few last-second trades can't set the final
+   mark either. (The window first counted 20 *trades*; review pointed out that 20 one-lot
+   "dust" trades could then fill it for the cost of 20 lots. Counting volume means moving
+   the close costs about as many lots as the window holds.)
+
+**Rejected:** *mid with a minimum quote size or minimum resting time* (raises the cost of
+walking but doesn't remove it); *a closing auction* (the most robust option real venues
+use, but a whole second matching mode); *time-windowed VWAP* (depends on wall-clock time,
+and the exchange layer is deliberately clock-free and deterministic; a volume window
+replays identically).
+
+**Remaining exposure, stated honestly:** a bot willing to pay can push the last few trades
+by crossing the spread against real counterparties near the close ("marking the close").
+The VWAP window and the position limit bound how much that can be worth.
+
+**Why the zero-sum identity doesn't help here:** every position is valued at one mark, so
+`sum(pnl) = sum(cash) + mark × sum(position) = 0` holds for *any* mark, manipulated or not.
+It checks the accounting, not the fairness of the mark. That is why the first two designs
+passed every invariant; the manipulation tests are separate and explicit
+(`TestMarkManipulation`, `test_closing_mark_is_vwap_of_recent_trades`).
