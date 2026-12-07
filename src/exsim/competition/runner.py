@@ -110,15 +110,17 @@ def validate(config: CompetitionConfig) -> None:
 class Competition:
     """Orchestrates server, bot processes, and the session clock.
 
-    ``on_started`` is awaited once the server is listening and every bot is connected,
-    just before trading opens (the CLI uses it to announce the run and start the web
-    leaderboard).
+    ``on_listening`` is called once the exchange is listening, before any bot is spawned
+    (the CLI reserves the web leaderboard's port there, so no bot can take it first).
+    ``on_started`` is awaited once every bot is connected, just before trading opens (the
+    CLI announces the run and starts serving the leaderboard).
     """
 
     def __init__(
         self,
         config: CompetitionConfig,
         on_started: Callable[[ExchangeServer], Awaitable[None]] | None = None,
+        on_listening: Callable[[ExchangeServer], None] | None = None,
     ) -> None:
         validate(config)
         self.config = config
@@ -132,6 +134,7 @@ class Competition:
             self.exchange, ServerConfig(host=config.host, port=config.port)
         )
         self._on_started = on_started
+        self._on_listening = on_listening
         self._procs: dict[str, asyncio.subprocess.Process] = {}
         self._logs: list[IO[bytes]] = []
         self._lock: IO[bytes] | None = None  # exclusive lock on the log dir while running
@@ -155,6 +158,8 @@ class Competition:
             self._lock_log_dir()
             await self._start_server()
             self._prepare_log_dir()
+            if self._on_listening is not None:
+                self._on_listening(self.server)
             await self._spawn_bots()
             await self._wait_for_bots()
             if self._on_started is not None:

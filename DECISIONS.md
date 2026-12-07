@@ -638,3 +638,101 @@ it, and the test asserts it traded up to a peak of exactly 7 and was then reject
 another's name by accident, or squatting a name. It is not a sandbox: all bots run as the
 same OS user, so a hostile bot could read another's environment or kill it. Real isolation
 would need separate users or containers.
+
+---
+
+## Leaderboard
+
+### D26. FastAPI on the exchange's own event loop; the page polls a JSON endpoint
+
+**Chosen:** the leaderboard is a FastAPI app served by uvicorn *as a task on the exchange
+server's event loop*. `GET /api/state` builds a snapshot straight from the `Exchange`
+object (standings, top-10 depth, last 20 trades, mark, session state); one static HTML
+page fetches it every 500 ms and re-renders with plain DOM calls.
+
+**Why the same loop:** the handlers are `async def` with no `await` inside, so each
+snapshot runs start to finish on the loop thread between two exchange events, exactly like
+the order handlers. It can never see the exchange halfway through processing an order (a
+fill applied to the buyer but not yet the seller). No locks, no copying state across
+threads or processes. The cost is that a slow request delays matching; a snapshot is a few
+dozen small objects, so that is microseconds, and the page polls at 2 Hz.
+
+**The `async def` is load-bearing.** The first version used plain `def` handlers, which
+FastAPI silently runs in a thread pool. The snapshot then raced the event loop: review
+caught snapshots where positions and P&L didn't sum to zero, and "dictionary changed size
+during iteration" 500s. A test now asserts the snapshot runs on the main thread (that is the guard; a
+second test that polls while trades churn is only a smoke test, since the race window is
+too small to hit reliably).
+
+**Binding the port ourselves.** uvicorn calls `sys.exit()` when it can't bind, which would
+end the whole exchange process. `serve_in_background` binds the socket first and hands it
+to uvicorn, so a busy port is an ordinary `OSError`. `WebServer.stop()` doesn't raise for
+the web server's own failures (it runs on the exchange's shutdown path) but does pass on a
+cancellation of its caller; the CLI prints a finished competition's results before
+stopping the page, so a Ctrl-C at that moment can't turn a completed run into
+"interrupted". Wildcard hosts (`::`, `""`) bind dual-stack so the printed
+`http://127.0.0.1:…` URL works.
+
+**Polling, defensively.** The page schedules the next request only after the previous one
+finishes, aborts any request that takes over 2 s, checks the HTTP status, and dims the
+tables while disconnected, so a slow or dead server can't pile up requests or show stale
+data as if it were live.
+
+**Rejected:**
+- *WebSocket push.* Lower latency and no wasted requests, but needs per-client send
+  queues, backpressure, and reconnect logic in the browser: the same problems the exchange
+  server already solves, solved again for a human audience that can't see faster than
+  ~2 updates a second anyway. Polling is stateless and trivially correct.
+- *Web server in a separate process reading a shared store.* Needs a serialisation format
+  and a store (or IPC) for no benefit at this scale.
+- *A frontend framework.* One page, three tables and a sparkline. Plain JS with
+  `textContent` (never `innerHTML`, which a test checks) means bot names can't inject
+  markup, and there is no build step.
+
+uvicorn's `serve()` normally installs its own SIGINT/SIGTERM handlers. A small subclass
+disables that, so Ctrl-C belongs to the exchange process: it ends the competition and
+prints the final leaderboard.
+
+**A private URL.** The page shows far more than bots receive over the protocol: 10 levels
+of depth, who traded with whom, and every rival's live position and P&L. Bots run on the
+same machine, so an open page would let one bot trade on information the others don't
+have (review caught this). The CLI
+therefore serves it under a random 128-bit key in the path (`http://host:8000/<key>/`),
+printed only to the runner's terminal; bots' output goes to log files, so they never see
+it. (So don't `tee` the runner's own output into a place bots can read.)
+
+The page binds a **specific literal** address, `--web-host` (default `127.0.0.1`, separate
+from the exchange's `--host`; a hostname is resolved and the literal IP is both bound and
+printed in the URL), and binds it **after the exchange is listening but before any bot is
+spawned** (a runner hook, `on_listening`), so a bot can't pre-empt it. It also refuses
+outright to use the exchange's port: on macOS a specific bind (`127.0.0.1:P`) succeeds next
+to a wildcard listener (`0.0.0.0:P`), so with `--host 0.0.0.0 --port 8000` the page would
+otherwise have silently taken every local bot connection away from the exchange (found in
+review; Linux refuses that bind, macOS doesn't). Review showed why both
+matter: on a wildcard bind (`0.0.0.0`/`::`), a same-user process can bind the more specific
+`127.0.0.1:port` and receive the printed URL's requests, private key included, and bots
+used to exist before the port was bound. A specific bind refuses a squatter (the page is
+then simply not started, with a warning; the same happens if `--web-port` equals the
+exchange's port); a wildcard `--web-host` still works for remote
+viewing but prints a warning about exactly this. Every other path is a cheap 404 (about 0.1 ms) that never touches exchange state, and
+uvicorn is capped at 32 concurrent connections, which bounds the work the page can put on
+the exchange's loop at once. That caps concurrency, not request rate. Measured: a local process
+flooding wrong-key requests over 8 keep-alive connections (~14k requests/s) raised a
+protocol client's order-to-ack latency from 0.38 ms to 1.95 ms median, and holding 32
+connections open makes the organiser's page answer 503. That is the same order of power a
+bot already has by flooding the exchange protocol itself, which also has no rate limit; a
+real venue would rate-limit both. (Same-user processes can't be fully sandboxed from each
+other, see D25: this stops a bot finding or intercepting the page, not a bot that sets out
+to read another process's memory.)
+
+**Wiring.** `exsim compete` and `exsim server` serve the page on `--web-port` (default
+8000; 0 disables). For a competition it starts once every bot is connected, just before
+trading opens. After the close it stays up for `--web-linger` seconds (default 15) showing
+the closed session and the final P&L at the closing mark; the first version stopped it
+the instant the session closed, so a browser never saw the official result. The results
+are printed before the linger starts, and Ctrl-C during it exits with the run's own code.
+When the server finally goes away the page keeps showing "session closed: final results"
+rather than marking the official result as stale. A busy web port is a warning, not a failed
+competition: the leaderboard is a convenience, the results are what matter. A test checks
+that Ctrl-C with the page running is handled once (uvicorn would otherwise capture SIGINT
+itself and re-raise it after its own shutdown).

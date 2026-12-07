@@ -18,6 +18,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+import httpx
 import pytest
 
 from exsim.cli import main, parse_bot
@@ -281,7 +282,7 @@ class TestCompetition:
 
 def test_cli_compete(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
     with pytest.raises(SystemExit) as info:
-        main(
+        cli_main(
             [
                 "compete",
                 "--duration",
@@ -317,7 +318,7 @@ def test_cli_setup_errors_exit_2_without_traceback(
     capsys: pytest.CaptureFixture[str], args: list[str], fragment: str
 ) -> None:
     with pytest.raises(SystemExit) as info:
-        main(["compete", "--duration", "1", "--port", "0", "--log-dir", "", *args])
+        cli_main(["compete", "--duration", "1", "--port", "0", "--log-dir", "", *args])
     assert info.value.code == 2
     err = capsys.readouterr().err
     assert fragment in err
@@ -329,6 +330,17 @@ def test_cli_rejects_bad_args(args: list[str]) -> None:
     with pytest.raises(SystemExit) as info:
         main(args)
     assert info.value.code == 2
+
+
+def _no_web(argv: list[str]) -> list[str]:
+    """Tests don't serve the web leaderboard unless they ask for it (it defaults to :8000)."""
+    if argv and argv[0] in ("compete", "server") and "--web-port" not in argv:
+        return [argv[0], "--web-port", "0", *argv[1:]]
+    return argv
+
+
+def cli_main(argv: list[str]) -> None:
+    main(_no_web(argv))
 
 
 def _cli(*args: str, ignore: tuple[signal.Signals, ...] = ()) -> list[str]:
@@ -347,7 +359,7 @@ def _cli(*args: str, ignore: tuple[signal.Signals, ...] = ()) -> list[str]:
         else:
             lines.append(f"signal.signal({int(sig)}, signal.SIG_DFL)")
     lines += ["from exsim.cli import main", "main()"]
-    return [sys.executable, "-c", "\n".join(lines), *args]
+    return [sys.executable, "-c", "\n".join(lines), *_no_web(list(args))]
 
 
 def _alive(pid: int) -> bool:
@@ -507,20 +519,22 @@ def test_cli_exit_1_when_accounting_check_fails(
 
     monkeypatch.setattr("exsim.competition.runner.check_consistency", broken)
     with pytest.raises(SystemExit) as info:
-        main(["compete", "--duration", "0.5", "--port", "0", "--log-dir", "", "--bot", "random"])
+        cli_main(
+            ["compete", "--duration", "0.5", "--port", "0", "--log-dir", "", "--bot", "random"]
+        )
     assert info.value.code == 1
     assert "consistency FAILED" in capsys.readouterr().out
 
 
 def test_cli_port_range_and_busy_server_port(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as info:
-        main(["compete", "--port", "70000"])
+        cli_main(["compete", "--port", "70000"])
     assert info.value.code == 2
     with socket.socket() as busy:
         busy.bind(("127.0.0.1", 0))
         busy.listen()
         with pytest.raises(SystemExit) as info:
-            main(["server", "--port", str(busy.getsockname()[1])])
+            cli_main(["server", "--port", str(busy.getsockname()[1])])
     assert info.value.code == 2
     assert "cannot listen" in capsys.readouterr().err
 
@@ -615,7 +629,7 @@ def test_log_dir_deleted_mid_run_still_reaps(tmp_path: Path) -> None:
 @pytest.mark.parametrize("flag", ["--position-limit", "--max-open-orders", "--reference-price"])
 def test_cli_rejects_nonpositive_exchange_settings(flag: str) -> None:
     with pytest.raises(SystemExit) as info:
-        main(["compete", flag, "0"])
+        cli_main(["compete", flag, "0"])
     assert info.value.code == 2
 
 
@@ -702,7 +716,7 @@ def test_unwritable_log_dir_is_a_setup_error(
     locked.chmod(0o555)
     try:
         with pytest.raises(SystemExit) as info:
-            main(["compete", "--duration", "1", "--port", "0", "--log-dir", str(locked)])
+            cli_main(["compete", "--duration", "1", "--port", "0", "--log-dir", str(locked)])
         assert info.value.code == 2
         err = capsys.readouterr().err
         assert "Traceback" not in err
@@ -713,7 +727,7 @@ def test_unwritable_log_dir_is_a_setup_error(
 
 def test_cli_rejects_nan_duration() -> None:
     with pytest.raises(SystemExit) as info:
-        main(["compete", "--duration", "nan"])
+        cli_main(["compete", "--duration", "nan"])
     assert info.value.code == 2
 
 
@@ -909,3 +923,408 @@ def test_interrupt_with_dead_stderr_pipe_exits_130(tmp_path: Path) -> None:
         assert not run.hang_bot_running()
     finally:
         run.cleanup()
+
+
+# ------------------------------------------------------------------------------------------
+# Web leaderboard wiring (milestone 5)
+# ------------------------------------------------------------------------------------------
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port: int = s.getsockname()[1]
+        return port
+
+
+def test_compete_serves_live_leaderboard(tmp_path: Path) -> None:
+    web_port = _free_port()
+    proc = subprocess.Popen(
+        _cli(
+            "compete",
+            "--duration",
+            "3",
+            "--port",
+            "0",
+            "--web-linger",
+            "0",
+            "--web-port",
+            str(web_port),
+            "--log-dir",
+            str(tmp_path),
+            "--bot",
+            "market_maker=mm",
+            "--bot",
+            "random=r",
+        ),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        lines = [proc.stdout.readline() for _ in range(2)]
+        url = lines[0].split("leaderboard: ")[1].strip()
+        assert url.startswith(f"http://127.0.0.1:{web_port}/")
+        assert len(url.rstrip("/").rsplit("/", 1)[1]) >= 20  # a random key in the path
+        assert "Trading for" in lines[1]
+        state = httpx.get(url + "api/state", timeout=5).json()
+        assert state["session_open"] is True
+        assert {r["name"] for r in state["standings"]} == {"mm", "r"}
+        assert "api/state" in httpx.get(url, timeout=5).text
+        # Without the key there is nothing to find.
+        assert httpx.get(f"http://127.0.0.1:{web_port}/api/state", timeout=5).status_code == 404
+        _, err = proc.communicate(timeout=60)
+        assert proc.returncode == 0, err
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def test_busy_web_port_is_a_warning_not_a_failure(tmp_path: Path) -> None:
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        proc = subprocess.run(
+            _cli(
+                "compete",
+                "--duration",
+                "1",
+                "--port",
+                "0",
+                "--web-port",
+                str(busy.getsockname()[1]),
+                "--log-dir",
+                str(tmp_path),
+                "--bot",
+                "random=r",
+            ),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    assert proc.returncode == 0, proc.stderr
+    assert "leaderboard not started" in proc.stderr
+    assert "Final leaderboard" in proc.stdout
+    assert "final results for" not in proc.stdout  # no page, so no linger
+
+
+def test_server_mode_serves_leaderboard() -> None:
+    web_port = _free_port()
+    proc = subprocess.Popen(
+        _cli("server", "--port", "0", "--web-port", str(web_port)),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        url = proc.stdout.readline().split("leaderboard: ")[1].strip()
+        assert "listening" in proc.stdout.readline()
+        state = httpx.get(url + "api/state", timeout=5).json()
+        assert state["session_open"] is True
+        proc.send_signal(signal.SIGINT)
+        proc.communicate(timeout=15)
+        assert proc.returncode == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def test_ctrl_c_with_leaderboard_is_handled_once(tmp_path: Path) -> None:
+    """uvicorn must not capture SIGINT itself (it would re-raise it after shutdown and the
+    CLI would report a second interrupt)."""
+    proc = subprocess.Popen(
+        _cli(
+            "compete",
+            "--duration",
+            "60",
+            "--port",
+            "0",
+            "--web-port",
+            str(_free_port()),
+            "--log-dir",
+            str(tmp_path),
+            "--bot",
+            "market_maker=mm",
+        ),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        assert "leaderboard" in proc.stdout.readline()
+        assert "Trading for" in proc.stdout.readline()
+        proc.send_signal(signal.SIGINT)
+        _, err = proc.communicate(timeout=30)
+        assert proc.returncode == 130
+        assert "SIGINT: stopping" in err
+        assert "already stopping" not in err
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def test_leaderboard_shows_the_close_and_final_pnl(tmp_path: Path) -> None:
+    """Regression: the page stopped at the close, so viewers never saw the final results."""
+    web_port = _free_port()
+    proc = subprocess.Popen(
+        _cli(
+            "compete",
+            "--duration",
+            "2",
+            "--port",
+            "0",
+            "--web-port",
+            str(web_port),
+            "--web-linger",
+            "30",
+            "--log-dir",
+            str(tmp_path),
+            "--bot",
+            "market_maker=mm",
+            "--bot",
+            "random=r",
+        ),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        url = proc.stdout.readline().split("leaderboard: ")[1].strip()
+        lines = []
+        while "final results for" not in (line := proc.stdout.readline()):
+            assert line, "process ended without lingering"
+            lines.append(line)
+        assert any("Final leaderboard" in ln for ln in lines)  # printed before the linger
+        state = httpx.get(url + "api/state", timeout=5).json()
+        saved = json.loads((tmp_path / "results.json").read_text())
+        assert state["session_open"] is False
+        assert state["mark"] == saved["standings"][0]["mark"]  # the closing mark
+        assert {r["name"]: r["pnl"] for r in state["standings"]} == {
+            r["name"]: r["pnl"] for r in saved["standings"]
+        }
+        proc.send_signal(signal.SIGINT)  # ending the linger early...
+        proc.communicate(timeout=15)
+        assert proc.returncode == 0  # ...doesn't turn a finished run into "interrupted"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def test_squatted_web_port_is_refused_not_hijacked(tmp_path: Path) -> None:
+    """Regression: with a wildcard bind, a process holding 127.0.0.1:port received the
+    printed URL's requests, private key included. The page now binds 127.0.0.1 itself."""
+    with socket.socket() as squatter:
+        squatter.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        squatter.bind(("127.0.0.1", 0))
+        squatter.listen()
+        port = squatter.getsockname()[1]
+        proc = subprocess.run(
+            _cli(
+                "compete",
+                "--duration",
+                "1",
+                "--port",
+                "0",
+                "--web-port",
+                str(port),
+                "--log-dir",
+                str(tmp_path),
+                "--bot",
+                "random=r",
+            ),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    assert proc.returncode == 0, proc.stderr
+    assert "leaderboard not started" in proc.stderr
+    assert "leaderboard: http" not in proc.stdout
+
+
+def test_wildcard_web_host_warns(tmp_path: Path) -> None:
+    proc = subprocess.run(
+        _cli(
+            "compete",
+            "--duration",
+            "1",
+            "--port",
+            "0",
+            "--web-port",
+            str(_free_port()),
+            "--web-host",
+            "0.0.0.0",
+            "--web-linger",
+            "0",
+            "--log-dir",
+            str(tmp_path),
+            "--bot",
+            "random=r",
+        ),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "wildcard" in proc.stderr
+
+
+@pytest.mark.parametrize("value", ["nan", "-1", "inf"])
+def test_web_linger_validated(value: str) -> None:
+    with pytest.raises(SystemExit) as info:
+        cli_main(["compete", "--web-linger", value])
+    assert info.value.code == 2
+
+
+def test_web_port_equal_to_exchange_port_only_disables_the_page(tmp_path: Path) -> None:
+    """Regression: binding the page first made `--port 8000` (= default web port) fatal."""
+    port = _free_port()
+    proc = subprocess.run(
+        _cli(
+            "compete",
+            "--duration",
+            "1",
+            "--port",
+            str(port),
+            "--web-port",
+            str(port),
+            "--log-dir",
+            str(tmp_path),
+            "--bot",
+            "random=r",
+        ),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "leaderboard not started" in proc.stderr
+    assert "consistency OK" in proc.stdout
+
+
+def test_web_port_is_reserved_before_any_bot_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    web_port = _free_port()
+    probe = tmp_path / "probe.txt"
+    monkeypatch.setenv("EXSIM_TEST_WEB_PORT", str(web_port))
+    monkeypatch.setenv("EXSIM_TEST_PROBE_FILE", str(probe))
+    proc = subprocess.run(
+        _cli(
+            "compete",
+            "--duration",
+            "0.5",
+            "--port",
+            "0",
+            "--web-port",
+            str(web_port),
+            "--web-linger",
+            "0",
+            "--log-dir",
+            str(tmp_path / "logs"),
+            "--bot",
+            "tests.idle_bot:PortProbe=probe",
+        ),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert probe.read_text() == "busy"  # the bot found the page's port already taken
+
+
+def test_hostname_web_host_binds_and_prints_a_literal_address(tmp_path: Path) -> None:
+    proc = subprocess.run(
+        _cli(
+            "compete",
+            "--duration",
+            "0.5",
+            "--port",
+            "0",
+            "--web-port",
+            str(_free_port()),
+            "--web-host",
+            "localhost",
+            "--web-linger",
+            "0",
+            "--log-dir",
+            str(tmp_path),
+            "--bot",
+            "random=r",
+        ),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    url = next(ln for ln in proc.stdout.splitlines() if ln.startswith("leaderboard: "))
+    assert "localhost" not in url
+    assert ("127.0.0.1" in url) or ("[::1]" in url)
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "0.0.0.0"])
+def test_page_never_takes_the_exchange_port(tmp_path: Path, host: str) -> None:
+    """Regression: on macOS, with --host 0.0.0.0, the page's 127.0.0.1 bind succeeded on the
+    exchange's port and swallowed every local bot connection (the run failed, exit 2)."""
+    port = _free_port()
+    proc = subprocess.run(
+        _cli(
+            "compete",
+            "--duration",
+            "1",
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "--web-port",
+            str(port),
+            "--connect-timeout",
+            "10",
+            "--log-dir",
+            str(tmp_path),
+            "--bot",
+            "random=r",
+        ),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "exchange's port" in proc.stderr
+    assert "consistency OK" in proc.stdout
+
+
+def test_malformed_web_host_is_only_a_warning(tmp_path: Path) -> None:
+    proc = subprocess.run(
+        _cli(
+            "compete",
+            "--duration",
+            "0.5",
+            "--port",
+            "0",
+            "--web-port",
+            str(_free_port()),
+            "--web-host",
+            "x" * 64 + ".invalid",
+            "--log-dir",
+            str(tmp_path),
+            "--bot",
+            "random=r",
+        ),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "leaderboard not started" in proc.stderr

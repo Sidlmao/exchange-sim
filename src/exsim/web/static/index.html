@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>exsim · live leaderboard</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9; --panel: #ffffff; --text: #16181d; --muted: #6b7280; --line: #e5e7eb;
+    --pos: #0f8a5f; --neg: #c2362f; --bid: rgba(15, 138, 95, 0.14); --ask: rgba(194, 54, 47, 0.14);
+    --accent: #2f5bea;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1115; --panel: #171a21; --text: #e6e8ec; --muted: #8b93a1; --line: #262b35;
+      --pos: #3ccf91; --neg: #ff6b61; --bid: rgba(60, 207, 145, 0.16); --ask: rgba(255, 107, 97, 0.16);
+      --accent: #7b9cff;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  .num { font-variant-numeric: tabular-nums; font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 28px;
+    padding: 18px 24px 10px; max-width: 1200px; margin: 0 auto;
+  }
+  h1 { font-size: 18px; margin: 0; font-weight: 650; letter-spacing: -0.01em; }
+  .pill {
+    display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--line); color: var(--muted);
+  }
+  .pill.open { background: var(--bid); color: var(--pos); }
+  .stat { color: var(--muted); font-size: 12px; }
+  .stat b { display: block; color: var(--text); font-size: 18px; font-weight: 600; }
+  main {
+    display: grid; gap: 16px; padding: 8px 24px 24px; max-width: 1200px; margin: 0 auto;
+    grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+  }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0 0 10px; font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { padding: 7px 6px; text-align: right; white-space: nowrap; }
+  th { font-size: 12px; color: var(--muted); font-weight: 500; border-bottom: 1px solid var(--line); }
+  td { border-bottom: 1px solid var(--line); }
+  tr:last-child td { border-bottom: none; }
+  th:nth-child(2), td:nth-child(2) { text-align: left; }
+  .pos { color: var(--pos); } .neg { color: var(--neg); }
+  .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; background: var(--muted); }
+  .dot.on { background: var(--pos); }
+  .bar { position: relative; width: 90px; height: 8px; background: var(--line); border-radius: 4px; display: inline-block; vertical-align: middle; margin-left: 8px; }
+  .bar i { position: absolute; top: 0; bottom: 0; border-radius: 4px; }
+  .bar .mid { position: absolute; left: 50%; top: -2px; bottom: -2px; width: 1px; background: var(--muted); }
+  .ladder td { padding: 3px 6px; position: relative; }
+  .ladder .fill { position: absolute; top: 2px; bottom: 2px; right: 0; border-radius: 3px; z-index: 0; }
+  .ladder span { position: relative; z-index: 1; }
+  .ladder tr.ask .fill { background: var(--ask); } .ladder tr.bid .fill { background: var(--bid); }
+  .ladder tr.ask td:first-child { color: var(--neg); } .ladder tr.bid td:first-child { color: var(--pos); }
+  .spread td { color: var(--muted); font-size: 12px; text-align: center; padding: 6px; }
+  .ladder td:nth-child(2) { text-align: right; }
+  #chart { width: 100%; height: 140px; display: block; }
+  .trades td:first-child { text-align: left; color: var(--muted); }
+  .empty { color: var(--muted); text-align: center; padding: 18px; }
+  .stale main { opacity: 0.55; transition: opacity 0.2s; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  footer { max-width: 1200px; margin: 0 auto; padding: 0 24px 24px; color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>exsim</h1>
+  <span id="session" class="pill" role="status" aria-live="polite">connecting…</span>
+  <div class="stat">Mark<b id="mark" class="num">–</b></div>
+  <div class="stat">Last trade<b id="last" class="num">–</b></div>
+  <div class="stat">Spread<b id="spread" class="num">–</b></div>
+  <div class="stat">Trades<b id="count" class="num">0</b></div>
+</header>
+<main>
+  <div style="display:grid; gap:16px; align-content:start">
+    <section>
+      <h2>Leaderboard</h2>
+      <table>
+        <caption class="sr-only">Leaderboard</caption>
+        <thead><tr><th>#</th><th>Bot</th><th>P&amp;L</th><th>Position</th><th>Trades</th><th>Volume</th></tr></thead>
+        <tbody id="board"><tr><td colspan="6" class="empty">No bots yet</td></tr></tbody>
+      </table>
+    </section>
+    <section>
+      <h2>Mark price</h2>
+      <svg id="chart" viewBox="0 0 600 140" preserveAspectRatio="none" role="img" aria-label="Mark price over time"></svg>
+    </section>
+  </div>
+  <div style="display:grid; gap:16px; align-content:start">
+    <section>
+      <h2>Order book</h2>
+      <table class="ladder num">
+        <caption class="sr-only">Order book: asks above the spread, bids below</caption>
+        <thead><tr><th style="text-align:left">Price</th><th>Quantity</th></tr></thead>
+        <tbody id="book"></tbody>
+      </table>
+    </section>
+    <section>
+      <h2>Recent trades</h2>
+      <table class="trades num">
+        <caption class="sr-only">Recent trades, newest first</caption>
+        <thead><tr><th style="text-align:left">Side</th><th>Price</th><th>Qty</th><th>Buyer</th><th>Seller</th></tr></thead>
+        <tbody id="trades"><tr><td colspan="5" class="empty">No trades yet</td></tr></tbody>
+      </table>
+    </section>
+  </div>
+</main>
+<footer>Prices in dollars (1 tick = $0.01). Updates every 500 ms from <span class="num">api/state</span>.
+After the close, P&amp;L is valued at the closing mark: the VWAP of the session's last 200 units traded (the live mark if nothing traded).</footer>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const usd = (ticks) => (ticks == null ? "–" : (ticks < 0 ? "-$" : "$") + (Math.abs(ticks) / 100).toFixed(2));
+const history = [];
+let wasOpen = false;
+let lastState = null;
+
+function el(tag, text, cls) {
+  const node = document.createElement(tag);
+  if (text != null) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+}
+
+// The pill is an aria-live region: only touch it when the text changes, so screen readers
+// don't re-announce the same status every 500 ms.
+function setPill(text, open) {
+  const pill = $("session");
+  if (pill.textContent !== text) pill.textContent = text;
+  pill.className = "pill" + (open ? " open" : "");
+}
+
+function renderBoard(rows, limit) {
+  const body = $("board");
+  body.replaceChildren();
+  if (!rows.length) { const tr = el("tr"); const td = el("td", "No bots yet", "empty"); td.colSpan = 6; tr.append(td); body.append(tr); return; }
+  rows.forEach((s, i) => {
+    const tr = el("tr");
+    const status = s.connected ? "connected" : "disconnected";
+    const dot = el("span", null, "dot" + (s.connected ? " on" : "")); dot.title = status;
+    const name = el("td"); name.append(dot, el("span", " (" + status + ")", "sr-only"));
+    name.insertBefore(document.createTextNode(s.name), name.children[1]);
+    const pnl = el("td", usd(s.pnl), "num " + (s.pnl > 0 ? "pos" : s.pnl < 0 ? "neg" : ""));
+    const pos = el("td", (s.position > 0 ? "+" : "") + s.position, "num");
+    const bar = el("span", null, "bar"); const fill = el("i"); const frac = Math.min(1, Math.abs(s.position) / limit) / 2;
+    fill.style.left = s.position >= 0 ? "50%" : (50 - frac * 100) + "%"; fill.style.width = (frac * 100) + "%";
+    fill.style.background = s.position >= 0 ? "var(--pos)" : "var(--neg)"; bar.append(fill, el("span", null, "mid")); pos.append(bar);
+    tr.append(el("td", String(i + 1), "num"), name, pnl, pos, el("td", String(s.trades), "num"), el("td", String(s.volume), "num"));
+    body.append(tr);
+  });
+}
+
+function renderBook(book) {
+  const body = $("book");
+  body.replaceChildren();
+  const all = [...book.asks, ...book.bids].map((l) => l[1]);
+  const max = Math.max(1, ...all);
+  const row = (cls, [price, qty]) => {
+    const tr = el("tr", null, cls);
+    const q = el("td"); const f = el("span", null, "fill"); f.style.width = (100 * qty / max) + "%";
+    q.append(f, el("span", String(qty)));
+    const p = el("td", usd(price)); p.append(el("span", cls === "ask" ? " (ask)" : " (bid)", "sr-only"));
+    tr.append(p, q);
+    return tr;
+  };
+  [...book.asks].reverse().forEach((l) => body.append(row("ask", l)));
+  const sp = el("tr", null, "spread"); const td = el("td");  td.colSpan = 2;
+  td.textContent = book.asks.length && book.bids.length ? "spread " + usd(book.asks[0][0] - book.bids[0][0]) : (book.asks.length || book.bids.length ? "one-sided book" : "empty book");
+  sp.append(td); body.append(sp);
+  book.bids.forEach((l) => body.append(row("bid", l)));
+}
+
+function renderTrades(trades) {
+  const body = $("trades");
+  body.replaceChildren();
+  if (!trades.length) { const tr = el("tr"); const td = el("td", "No trades yet", "empty"); td.colSpan = 5; tr.append(td); body.append(tr); return; }
+  for (const t of trades) {
+    const tr = el("tr");
+    tr.append(el("td", t.aggressor === "buy" ? "▲ buy" : "▼ sell", t.aggressor === "buy" ? "pos" : "neg"),
+      el("td", usd(t.price)), el("td", String(t.quantity)), el("td", t.buyer), el("td", t.seller));
+    body.append(tr);
+  }
+}
+
+function renderChart() {
+  const svg = $("chart");
+  svg.replaceChildren();
+  if (history.length === 1) {
+    // One point (first poll, or a page opened after the close) is no line: just label it.
+    const ns = "http://www.w3.org/2000/svg";
+    const label = document.createElementNS(ns, "text");
+    label.setAttribute("x", "4"); label.setAttribute("y", "20"); label.setAttribute("fill", "var(--muted)");
+    label.setAttribute("font-size", "13"); label.textContent = "mark " + usd(history[0]);
+    svg.append(label);
+    return;
+  }
+  if (history.length < 2) return;
+  const lo = Math.min(...history), hi = Math.max(...history), pad = Math.max(1, (hi - lo) * 0.1);
+  const y = (v) => 135 - ((v - (lo - pad)) / ((hi + pad) - (lo - pad))) * 130;
+  const x = (i) => (i / (history.length - 1)) * 600;
+  const ns = "http://www.w3.org/2000/svg";
+  const path = document.createElementNS(ns, "polyline");
+  path.setAttribute("points", history.map((v, i) => x(i).toFixed(1) + "," + y(v).toFixed(1)).join(" "));
+  path.setAttribute("fill", "none"); path.setAttribute("stroke", "var(--accent)");
+  path.setAttribute("stroke-width", "2"); path.setAttribute("vector-effect", "non-scaling-stroke");
+  const label = document.createElementNS(ns, "text");
+  label.setAttribute("x", "4"); label.setAttribute("y", "14"); label.setAttribute("fill", "var(--muted)");
+  label.setAttribute("font-size", "11"); label.textContent = usd(hi) + " high · " + usd(lo) + " low";
+  svg.append(path, label);
+}
+
+// One request at a time: the next poll is scheduled only after this one finishes, and a
+// request that hangs is aborted, so slow or dead servers can't pile up requests or render
+// stale responses over newer ones.
+async function tick() {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 2000);
+  try {
+    // Relative URL: the page may be served under a private /<key>/ prefix.
+    const res = await fetch("api/state", { cache: "no-store", signal: abort.signal });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const s = await res.json();
+    document.body.classList.remove("stale");
+    lastState = s;
+    setPill(s.session_open ? "session open" : "session closed", s.session_open);
+    $("mark").textContent = usd(s.mark);
+    $("last").textContent = usd(s.last_trade);
+    $("spread").textContent = s.best_bid != null && s.best_ask != null ? usd(s.best_ask - s.best_bid) : "–";
+    $("count").textContent = s.trade_count;
+    renderBoard(s.standings, s.position_limit);
+    renderBook(s.book);
+    renderTrades(s.trades);
+    // While trading, plot the live mark; once, at the close, plot the frozen closing mark
+    // that the final P&L is valued at.
+    if (s.session_open || !history.length || wasOpen) { history.push(s.mark); if (history.length > 600) history.shift(); }
+    wasOpen = s.session_open;
+    renderChart();
+  } catch (err) {
+    if (lastState && !lastState.session_open) {
+      // The server went away after the close: what's shown is the official final result.
+      setPill("session closed: final results", false);
+    } else {
+      setPill("disconnected (showing last data)", false);
+      document.body.classList.add("stale");
+    }
+  } finally {
+    clearTimeout(timer);
+    setTimeout(tick, 500);
+  }
+}
+tick();
+</script>
+</body>
+</html>

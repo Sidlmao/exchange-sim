@@ -8,11 +8,14 @@ import contextlib
 import logging
 import math
 import os
+import secrets
 import signal
+import socket
 import sys
 import traceback
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from exsim.bots import BOTS
 from exsim.competition.leaderboard import format_leaderboard
@@ -25,6 +28,9 @@ from exsim.competition.runner import (
 )
 from exsim.server.exchange import Exchange, ExchangeConfig
 from exsim.server.server import ExchangeServer, ServerConfig
+
+if TYPE_CHECKING:
+    from exsim.web.app import WebServer
 
 DEFAULT_BOTS = ("random", "market_maker", "momentum", "mean_reversion")
 
@@ -50,6 +56,13 @@ def _positive_int(text: str) -> int:
     value = int(text)
     if value <= 0:
         raise argparse.ArgumentTypeError(f"must be a positive integer, got {text}")
+    return value
+
+
+def _nonneg_float(text: str) -> float:
+    value = float(text)
+    if not (value >= 0 and math.isfinite(value)):  # also rejects nan
+        raise argparse.ArgumentTypeError(f"must be a finite number >= 0, got {text}")
     return value
 
 
@@ -80,6 +93,14 @@ def _exchange_args(p: argparse.ArgumentParser) -> None:
         "--max-open-orders", type=_positive_int, default=50, help="max resting orders per bot"
     )
     p.add_argument("--reference-price", type=_positive_int, default=10_000, help="in cents")
+    p.add_argument(
+        "--web-port", type=_port, default=8000, help="live leaderboard port; 0 disables it"
+    )
+    p.add_argument(
+        "--web-host",
+        default="127.0.0.1",
+        help="interface for the leaderboard (separate from --host; keep it specific)",
+    )
 
 
 def _exchange_config(args: argparse.Namespace) -> ExchangeConfig:
@@ -103,14 +124,24 @@ async def _compete(args: argparse.Namespace) -> int:
         log_dir=Path(args.log_dir) if args.log_dir else None,
         connect_timeout=args.connect_timeout,
     )
+    web = _Leaderboard(args.web_host, args.web_port)
+    announce = _announce(bots, config.duration)
+
+    async def on_started(server: ExchangeServer) -> None:
+        await web.start(server)
+        await announce(server)
+
     try:
-        competition = Competition(config, on_started=_announce(bots, config.duration))
+        # The page's port is reserved once the exchange listens (so it can't steal the
+        # exchange's port) and before any bot is spawned (so no bot can take it first).
+        competition = Competition(config, on_started=on_started, on_listening=web.bind)
     except ValueError as exc:
         say(f"error: {exc}", err=True)
         return EXIT_SETUP
     try:
         result = await competition.run()
     except (CompetitionError, OSError) as exc:
+        await web.stop()
         say(f"competition failed: {exc}", err=True)
         return EXIT_SETUP
     except asyncio.CancelledError:
@@ -121,8 +152,16 @@ async def _compete(args: argparse.Namespace) -> int:
             say("\ninterrupted during shutdown; results above are final", err=True)
         else:
             say("\ninterrupted before the session finished; no results", err=True)
+        with contextlib.suppress(asyncio.CancelledError):
+            await web.stop()
         raise
+    # The run is complete: print it first, and don't let an interrupt while the web page
+    # lingers or shuts down turn a finished competition into "interrupted".
     _print_result(result, config.log_dir)
+    with contextlib.suppress(asyncio.CancelledError):
+        await web.linger(args.web_linger)
+    with contextlib.suppress(asyncio.CancelledError):
+        await web.stop()
     return EXIT_OK if result.consistency.ok else EXIT_INCONSISTENT
 
 
@@ -179,17 +218,113 @@ async def _serve(args: argparse.Namespace) -> int:
     except OSError as exc:
         say(f"cannot listen on {args.host}:{args.port}: {exc.strerror or exc}", err=True)
         return EXIT_SETUP
-    server.open_session()
-    say(f"exchange listening on {args.host}:{server.port}; Ctrl-C to stop")
+    web = _Leaderboard(args.web_host, args.web_port)
+    web.bind(server)
     try:
+        await web.start(server)
+        server.open_session()
+        say(f"exchange listening on {args.host}:{server.port}; Ctrl-C to stop")
         await asyncio.Event().wait()
     except asyncio.CancelledError:
         pass  # Ctrl-C / SIGTERM is how a server is meant to stop
     finally:
         server.close_session()
         say(format_leaderboard(exchange.standings(), title="Final leaderboard"))
+        await web.stop()
         await server.stop()
     return EXIT_OK
+
+
+def _url_host(host: str) -> str:
+    """Host as it should appear in a URL someone can open."""
+    if host in ("0.0.0.0", "::", ""):
+        return "127.0.0.1"
+    return f"[{host}]" if ":" in host else host
+
+
+class _Leaderboard:
+    """The optional live web page. Failing to start it is a warning, not a failed run.
+
+    It is served under a random URL key printed only here: the page shows more than bots
+    get over the protocol (depth, trade counterparties, rivals' positions and P&L), and
+    bots run on the same machine. Bots' output goes to log files, so they never see this
+    line. The port is bound on a *specific* address (``--web-host``, default 127.0.0.1)
+    before any bot is spawned: on a wildcard bind, a same-user process could bind the more
+    specific 127.0.0.1:port and receive the printed URL's requests, key included.
+    """
+
+    def __init__(self, host: str, port: int) -> None:
+        self.host, self.port = host, port
+        self.key = secrets.token_urlsafe(16)
+        self._sock: socket.socket | None = None
+        self._web: WebServer | None = None
+
+    def bind(self, server: ExchangeServer) -> None:
+        """Reserve the port now, before any bot exists. A failure only disables the page."""
+        if self.port == 0:
+            return
+        if self.port == server.port:
+            # Never rely on the OS to refuse this: on macOS a specific bind (127.0.0.1:P)
+            # succeeds next to the exchange's wildcard listener (0.0.0.0:P) and would
+            # silently take every local bot connection away from the exchange.
+            self._warn(f"port {self.port} is the exchange's port")
+            return
+        from exsim.web.app import bind_web_socket  # noqa: PLC0415 - optional, heavy import
+
+        if self.host in ("", "::", "0.0.0.0"):
+            say(
+                "warning: --web-host is a wildcard; on macOS/BSD any local process can bind "
+                f"127.0.0.1:{self.port} and intercept the leaderboard's private URL",
+                err=True,
+            )
+        try:
+            # Bind a literal address and print that same literal in the URL: a hostname
+            # like "localhost" resolves to several addresses, and binding only one would
+            # leave the others free for a squatter that the browser might reach instead.
+            if self.host not in ("", "::", "0.0.0.0"):
+                info = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
+                self.host = str(info[0][4][0])
+            self._sock = bind_web_socket(self.host, self.port)
+        except OSError as exc:
+            self._warn(exc.strerror or str(exc))
+        except (UnicodeError, ValueError) as exc:  # e.g. a malformed --web-host
+            self._warn(str(exc))
+
+    async def start(self, server: ExchangeServer) -> None:
+        if self._sock is None:
+            return
+        from exsim.web.app import serve_in_background  # noqa: PLC0415
+
+        sock, self._sock = self._sock, None
+        try:
+            self._web = await serve_in_background(server, key=self.key, sock=sock)
+        except Exception as exc:
+            sock.close()
+            self._warn(str(exc))
+            return
+        say(f"leaderboard: http://{_url_host(self.host)}:{self.port}/{self.key}/")
+
+    def _warn(self, reason: str) -> None:
+        say(
+            f"warning: leaderboard not started on {self.host}:{self.port} ({reason}); "
+            "choose another --web-port, or 0 to disable",
+            err=True,
+        )
+
+    async def linger(self, seconds: float) -> None:
+        """Keep serving the (now final) standings for a while, so viewers see the close."""
+        if self._web is None or seconds <= 0:
+            return
+        say(f"leaderboard shows the final results for {seconds:g}s more (Ctrl-C to exit now)")
+        await asyncio.sleep(seconds)
+
+    async def stop(self) -> None:
+        if self._sock is not None:  # bound but never started (e.g. the run failed early)
+            self._sock.close()
+            self._sock = None
+        if self._web is not None:
+            await self._web.stop()
+            self._web = None
 
 
 def _handle_signals() -> None:
@@ -246,6 +381,13 @@ def main(argv: list[str] | None = None) -> None:
         "Default: one of each example bot.",
     )
     compete.add_argument("--log-dir", default="runs/latest", help="'' to disable")
+    compete.add_argument(
+        "--web-linger",
+        type=_nonneg_float,
+        default=15.0,
+        help="seconds to keep the leaderboard up after the close, showing final results "
+        "(Ctrl-C to exit sooner)",
+    )
     compete.add_argument(
         "--connect-timeout",
         type=_positive_float,

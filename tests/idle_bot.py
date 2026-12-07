@@ -91,3 +91,25 @@ class Never(Bot):
     ) -> None:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         time.sleep(3600)
+
+
+class PortProbe(Bot):
+    """Tries to bind the leaderboard's port as soon as it starts, and records the result."""
+
+    @override
+    async def run(
+        self, host: str = "127.0.0.1", port: int = 7001, token: str | None = None
+    ) -> None:
+        import socket  # noqa: PLC0415
+
+        target = int(os.environ["EXSIM_TEST_WEB_PORT"])
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("127.0.0.1", target))
+                result = "bound"
+            except OSError:
+                result = "busy"
+        with open(os.environ["EXSIM_TEST_PROBE_FILE"], "w") as f:
+            f.write(result)
+        await super().run(host, port, token)
