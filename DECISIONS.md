@@ -415,3 +415,110 @@ The VWAP window and the position limit bound how much that can be worth.
 It checks the accounting, not the fairness of the mark. That is why the first two designs
 passed every invariant; the manipulation tests are separate and explicit
 (`TestMarkManipulation`, `test_closing_mark_is_vwap_of_recent_trades`).
+
+---
+
+## Bot SDK and bots
+
+### D20. Synchronous callbacks, sends buffered and flushed after each callback
+
+**Chosen:** strategies override plain methods (`on_book`, `on_trade`, `on_fill`, `on_timer`,
+...) and call `buy`/`sell`/`cancel` from them. Sending writes the frame into the transport
+buffer immediately (no `await`); the SDK `drain()`s once after each callback returns.
+
+**Rejected:** *async callbacks* (`async def on_book`). More flexible, but every bot author
+then has to understand `await`, and a strategy that awaits mid-callback can observe its own
+state changing underneath it. A synchronous callback runs to completion against a
+consistent snapshot of position and book. The cost is that a strategy can't do slow I/O
+inside a callback, which a trading bot shouldn't anyway.
+
+### D21. The SDK keeps the bot's view of its own state
+
+`Bot` tracks `position` and `cash` (taken from each `fill`, which carries the exchange's
+authoritative post-trade values rather than accumulating deltas locally, so the bot can't
+drift), top of book, last trade, and `open_orders`, including orders not yet acked and
+market orders in flight. `room(side)` mirrors the exchange's worst-case risk check, so a
+bot that sizes orders within `room` is never rejected for `position_limit`.
+
+`cancel()` and `cancel_all()` move orders out of `open_orders` immediately, into
+`pending_cancels`, which **still count toward `room()`** until the exchange confirms each
+one (`cancelled`, a final fill, or an `unknown_order` reject of the cancel, which can only
+arrive after the order's final fill). The first version dropped them from `room()` at
+once; review showed that if an order had already filled at the exchange but the fill was
+still in flight, the bot's position was stale *and* the order no longer counted, so `room()`
+overstated what was safe and a requote could be rejected for `position_limit`. A
+delayed-delivery loopback test, with that exact sequence pinned as a hypothesis `@example`,
+now guards it.
+
+`run()` resets per-connection state (open orders, book, last trade) every time it starts,
+because the server cancels a bot's orders when it disconnects without being able to tell
+it. Reusing one `Bot` instance to reconnect is therefore safe. A review found the first
+version kept stale orders across reconnects, permanently shrinking `room()`.
+
+`bind(sender, welcome)` attaches any object with `new_order`/`cancel`/`cancel_all`. `run()`
+uses it with the real client; tests use it with a fake that records orders, or a loopback
+into a real `Exchange`. A hypothesis test drives random orders through that loopback and
+checks the bot's position, cash, open orders and `room()` against the exchange after every
+step, with zero position-limit rejects.
+
+`mark()` mirrors the exchange's mark (last trade, else reference) and `clamp_to_band()`
+keeps prices inside the band *around the last mark the bot has seen*. That is not a hard
+guarantee: the exchange checks each order against the mark when it processes it, and a
+trade still in flight (including one caused by the bot's own earlier order in the same
+callback) can move the band. An earlier version of this document claimed it was; review
+found the market maker crossing the book with its bid, moving the mark, and getting its
+own ask rejected. Strategies that rely on the band should not cross the book. `welcome` carries the exchange's last trade price so
+`mark()` is right immediately after a (re)connect; before that field existed, a reconnected
+bot centred on the reference price and could have every quote rejected by a narrow band. `fair_price()` is a separate strategy heuristic (the
+mid if quoted), and is documented as *not* the exchange's mark.
+
+A `reject` that names one of the bot's orders means that order is gone: in `open_orders` it
+can only be the new order being refused (cancels move orders to `pending_cancels` first),
+and in `pending_cancels` it is either a refused order or a cancel that found nothing.
+
+**Cancel-then-replace without waiting:** the exchange processes one connection's messages
+in order, so `cancel_all()` can clear `open_orders` and the bot can send new quotes at once.
+By the time the exchange checks the new orders' risk, the old ones are already gone. This
+gives a market maker one-round-trip requoting with no extra state machine.
+
+### D22. Strategy exceptions are logged, not fatal
+
+A bug in `on_trade` logs a traceback and the bot keeps running. In a competition, one
+`ZeroDivisionError` on a rare message shouldn't knock a bot out of a 60-second session.
+State updates (position, book) happen *before* the callback, so they are never skipped.
+
+### D23. Example strategies
+
+| Bot | Signal | Orders | Role in the market |
+|---|---|---|---|
+| `random` | Private belief: Gaussian random walk with a 5% per-tick pull toward the mark | Small limit orders near belief (biased to cross), 30% market orders; cancels its own orders that a new one would cross | Noise flow; its drifting belief makes trends for others to find |
+| `market_maker` | Last trade, shifted by `0.1` tick per unit of inventory | Two-sided quotes, 2 ticks each side of center, requoted on change and after fills | Liquidity; inventory skew pulls it back toward flat |
+| `momentum` | Fast (5) vs slow (20) moving average of trade prices | Market orders toward a target of ±30 | Trend follower |
+| `mean_reversion` | Deviation of last trade from an EMA (α = 0.05) | Passive limit at the touch, target `-4 × deviation`, capped at ±40; left alone while unchanged, to keep queue priority | Fades moves; earns the spread when right |
+
+**Why the market maker anchors on the last trade, not the mid:** the mid is usually its own
+quotes. Anchoring there makes the inventory skew compound on every requote, so its quotes
+walked away at ~10 ticks/s while it held inventory, dragging everyone's mark (found in
+review; a test now feeds its own quotes back as the book and asserts they stay put).
+
+Review also caught the random trader cancelling 10-20% of its own orders via self-trade
+prevention (its crossing orders hit its own resting ones) and, with several instances,
+beliefs drifting ~100 ticks apart and pinning positions at the limit. It now cancels its
+own crossed orders first and anchors its belief to the mark. The market maker never crosses the book (its bid stays below the best ask and vice versa),
+skips a side that has no in-band price that doesn't cross, and quotes only the
+inventory-reducing side when the band squeezes bid and ask together. When its prices are unchanged it **tops up** each side to its target size with an extra
+order at the same price, instead of cancelling and replacing. (A review found the
+cancel-and-resize version churning every tick near the position limit: `room()`
+conservatively counts the quote being replaced, so the new size flipped 5, 2, 5, 2...
+Topping up never cancels, keeps queue priority, and converges.) It requotes only on its
+timer, not inside `on_fill`: the exchange sends a fill *before* that trade's book
+update, so at `on_fill` time the book is stale, and requoting from it re-bid straight into
+an aggressor's remaining order (doubling inventory instead of reducing it). The SDK also
+sets `last_trade` from each fill for the same reason: the trade's price is already the
+exchange's mark when the fill arrives.
+
+Each is 30-80 lines, mostly comments explaining the choices above; the `Joiner` example
+in the `Bot` docstring shows a working bot in six (and has its own test). Each strategy is
+unit tested deterministically by feeding messages into
+`Bot.handle()` with a fake client that records orders. No sockets, no timing. The random
+trader is seeded, so its order stream is reproducible.
