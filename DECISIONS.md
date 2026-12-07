@@ -522,3 +522,119 @@ in the `Bot` docstring shows a working bot in six (and has its own test). Each s
 unit tested deterministically by feeding messages into
 `Bot.handle()` with a fake client that records orders. No sockets, no timing. The random
 trader is seeded, so its order stream is reproducible.
+
+---
+
+## Competition
+
+### D24. Bots run as separate processes
+
+**Chosen:** the runner starts the exchange in its own process and launches each bot with
+`python -m exsim.bots <kind> --name ...` as a subprocess, over real TCP on localhost.
+
+**Rejected:** *bots as asyncio tasks in the exchange's event loop.* Simpler and faster to
+start, but a bot that does heavy computation in a callback blocks the loop, which stalls the
+exchange and every other bot. A crash or `sys.exit` in a bot could take the exchange down.
+In-process bots are fine for tests (several tests do exactly that), but in a competition
+the processes must be isolated. Separate processes also mean a bot can be written in any
+language that speaks the protocol: against `exsim server` today. (`exsim compete` currently
+launches Python bots, registry kinds or `module:Class`, because it hands each its roster
+token.)
+
+### D25. Session lifecycle, failure handling, and final standings
+
+1. **Validate first.** Unique names matching the protocol's name rule (they also become log
+   file names, so `../x` is refused rather than written outside the log dir), known bot
+   kinds, positive duration, a port in 0-65535, a usable log dir, positive exchange
+   settings. Names are compared case-insensitively, since they become log file names and
+   macOS filesystems ignore case. Mistakes are a one-line
+   error and exit code 2, never a traceback.
+2. **Start**: take an exclusive `flock` on the log dir (another running competition's
+   directory is refused without being touched), bind the port (a port in use is a clear
+   error suggesting `--port 0`, and since this run holds the lock, its failure record
+   replaces any stale results), clear this run's old artifacts, spawn bots, and wait until
+   every bot is connected. Fail fast, naming the bot and its log file, if a process exits or
+   the connect timeout passes. The session stays closed while bots connect, so nobody gets
+   a head start. (`--connect-timeout`, default 15 s, for slow-starting bots.)
+3. **Trade** for the duration.
+4. **Close** the session. This freezes the closing mark and cancels all resting orders, so
+   the standings are final the moment it returns, regardless of messages still in flight.
+   **Results are written right here**, before shutdown starts, so an interrupt during
+   shutdown can't lose a completed session.
+5. **Shut down** (on success *and* on every failure path, including Ctrl-C, SIGTERM and a
+   second interrupt during shutdown): stop the server, after which healthy bots exit on
+   EOF (the server gives connections up to 1 s to flush first); wait for all bots **together**
+for up to 5 s; then `SIGKILL` **every** bot's process
+   group. Each bot runs in its own group, so anything it spawned dies with it, even if the
+   bot itself exited cleanly. The kill sits in nested `finally` blocks, so cancellation at
+   any await still reaches it.
+
+   This step took five review rounds. The first version waited 5 s per bot in turn and
+   leaked hung bots on SIGTERM; the second skipped the kill if interrupted during the wait,
+   and only killed groups of bots still running, orphaning children of bots that exited;
+   the third mapped SIGTERM to `KeyboardInterrupt`, which asyncio raises from inside its
+   event loop, so a second SIGTERM escaped cleanup; the fourth re-raised SIGTERM/SIGHUP as
+   SIGINT to reuse asyncio's handler, but that handler raises `KeyboardInterrupt` itself
+   from the second SIGINT on (a burst of Ctrl-Cs leaked bots), does nothing when SIGINT is
+   inherited as ignored (shell background jobs: SIGTERM was silently ignored), and
+   overriding SIGHUP broke `nohup`.
+
+   **Final design:** the CLI owns the signals. `loop.add_signal_handler` registers SIGINT,
+   SIGTERM and SIGHUP; the handler runs as an ordinary loop callback, never in the middle
+   of other code. The first signal cancels the main task (whose cleanup stops the server
+   and reaps every bot); later signals only print "already stopping". A signal inherited
+   as *ignored* is left ignored, which is how `nohup` and background jobs are meant to
+   work. Writing `results.json` can't block shutdown: a write failure (log dir deleted
+   mid-run, disk full) is logged and the reap still happens. A non-writable log dir is
+   detected before any bot starts.
+
+   A lesson from the tests: the "hung bot was killed" checks used `pgrep -f "--name …"`,
+   and pgrep parsed the leading `--` as an option, failed, printed nothing, and so reported
+   "not running" every time. Every leak assertion was vacuous until a mutation run showed
+   the old code passing. The helper now asserts pgrep itself succeeded.
+
+**Checks.** `sum(position) == 0`, `sum(cash) == 0`, `sum(P&L) == 0`, and **peak**
+`|position| <= limit`. The exchange records each account's largest-ever absolute position,
+so a breach that was unwound before the close still fails.
+
+**Output that can't change the outcome.** All CLI output goes through one `say()` helper.
+If the terminal or pipe is gone (`| head`, `| tee` killed by the same Ctrl-C, a closed SSH
+session), it points that stream's file descriptor at `/dev/null` instead of letting the
+`BrokenPipeError` (or Python's failed final flush, exit 120) replace the real exit code.
+
+**Exit codes**, so a script can't mistake a broken run for a valid one:
+
+| Code | Meaning |
+|---|---|
+| 0 | Completed, all checks passed |
+| 1 | Completed, an accounting check failed |
+| 2 | Could not run: bad arguments, port in use, a bot failed to start or connect |
+| 3 | Unexpected internal error (a bug); bots are still reaped |
+| 130 | Interrupted (SIGINT, SIGTERM or SIGHUP); bots are still reaped. If the session had already closed, its final results are printed and saved |
+
+A bot that crashes mid-session doesn't invalidate the run (its account is still valued at
+the close): status stays `completed`, exit code 0, and the CLI prints a warning with the
+bot's exit code. `exsim server` is meant to be stopped with Ctrl-C, so there that exits 0
+after printing the final leaderboard.
+
+**Artifacts.** `runs/latest/results.json` and `runs/latest/<name>.log`. At the start of
+every run, the old `results.json` and the `<name>.log` of each configured bot are deleted,
+and nothing else (an earlier version deleted every `*.log` in the directory, which is wrong
+for `--log-dir .`), and a failed or interrupted run
+writes `{"status": "failed" | "interrupted", "error": ...}`, so the directory never shows a
+previous run's results as if they were current. The one exception is deliberate: a run
+refused because its log dir is locked by *another* running competition writes nothing,
+since that directory belongs to the other run. (A run that fails only on the port holds its
+own lock, so it does write its failure record.) A `.lock` file stays in the log dir (it is
+what `flock` locks; harmless to delete between runs). `results.json` amounts are integer cents;
+`bots[].ever_connected` says whether a bot logged in at all.
+
+**Position limits** are enforced pre-trade by the exchange (D16), not by the runner. A test
+runs a bot that buys 1 lot at a time with market orders, ignoring `room()`, against a
+limit of 7: every order fits on its own, so only the exchange's cumulative check can stop
+it, and the test asserts it traded up to a peak of exactly 7 and was then rejected.
+
+**What the roster token does and doesn't protect.** It stops one bot connecting under
+another's name by accident, or squatting a name. It is not a sandbox: all bots run as the
+same OS user, so a hostile bot could read another's environment or kill it. Real isolation
+would need separate users or containers.
