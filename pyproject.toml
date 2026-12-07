@@ -1,0 +1,61 @@
+[project]
+name = "exsim"
+version = "0.1.0"
+description = "A deterministic limit-order-book exchange simulator with a trading-bot competition."
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+]
+
+[project.scripts]
+exsim = "exsim.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "hypothesis>=6.115",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "httpx>=0.27",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/exsim"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests", "bench"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "N", "SIM", "RUF", "PL", "PT", "ANN", "D"]
+ignore = [
+    "D203", "D213",          # conflicting docstring styles; we use D211 + D212
+    "D105", "D107",          # magic methods / __init__ documented on the class
+    "PLR0913",               # dataclass-like constructors legitimately take many args
+    "PLR2004",               # magic values are fine in tests and protocol constants
+    "PLR0917",               # engine hot paths pass positional args deliberately (speed)
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D", "ANN", "PLR0915", "PLR0912"]
+"bench/**" = ["D", "T201"]
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+mypy_path = "src"
+files = ["src", "tests", "bench"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-q"
