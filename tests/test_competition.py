@@ -1328,3 +1328,27 @@ def test_malformed_web_host_is_only_a_warning(tmp_path: Path) -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert "leaderboard not started" in proc.stderr
+
+
+def test_cli_warns_about_bots_that_left_before_the_close(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    with pytest.raises(SystemExit) as info:
+        cli_main(
+            [
+                "compete",
+                "--duration",
+                "1.5",
+                "--port",
+                "0",
+                "--log-dir",
+                str(tmp_path),
+                "--bot",
+                "tests.idle_bot:Crash=crash",
+                "--bot",
+                "market_maker=mm",
+            ]
+        )
+    assert info.value.code == 0
+    out = capsys.readouterr().out
+    assert "bot crash had disconnected before the close" in out

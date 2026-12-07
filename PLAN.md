@@ -8,7 +8,7 @@ correct, well-tested system with measured performance, not a large feature list.
 ```
                  ┌────────────────────────── exchange process (one asyncio loop) ──────────────────────────┐
                  │                                                                                          │
- bot process ──TCP──▶ server.connection ──▶ server.exchange.Exchange ──▶ engine.MatchingEngine (OrderBook)  │
+ bot process ──TCP──▶ server.server     ──▶ server.exchange.Exchange ──▶ engine.MatchingEngine (OrderBook)  │
  bot process ──TCP──▶   (framing, auth,      (accounts, risk checks,      (pure, deterministic, no I/O)     │
  bot process ──TCP──▶    per-client queue)    client-id mapping, P&L)                                       │
                  │            ▲                         │                                                   │

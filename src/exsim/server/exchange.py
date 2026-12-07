@@ -77,7 +77,7 @@ class ExchangeConfig:
     closing_vwap_volume: int = 200
     """The closing mark is the VWAP of the last this-many units traded (not trades: a
     window counted in trades could be filled cheaply with one-lot "dust" trades)."""
-    recent_trades: int = 50
+    recent_trades: int = 20
     """How many recent trades to keep for the leaderboard page."""
 
     def __post_init__(self) -> None:

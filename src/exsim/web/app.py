@@ -32,16 +32,14 @@ DEPTH_LEVELS = 10
 
 
 def snapshot(exchange: Exchange, server: ExchangeServer | None = None) -> dict[str, Any]:
-    """Everything the page shows, as JSON-ready data. Prices are integer ticks (cents)."""
+    """Everything the page shows, as JSON-ready data. Prices are integer ticks (cents).
+
+    Connection status comes from the exchange's accounts, the same source as the CLI's
+    leaderboard and ``results.json``. (``server`` is accepted for callers that have one.)
+    """
     depth = exchange.engine.depth(DEPTH_LEVELS)
     top = exchange.engine.top_of_book()
-    connected = set(server.connected_bots) if server is not None else None
-    standings = []
-    for s in exchange.standings():
-        row = asdict(s)
-        if connected is not None:
-            row["connected"] = s.name in connected
-        standings.append(row)
+    standings = [asdict(s) for s in exchange.standings()]
     return {
         "session_open": exchange.session_open,
         "seq": exchange.seq,
@@ -53,7 +51,7 @@ def snapshot(exchange: Exchange, server: ExchangeServer | None = None) -> dict[s
         "best_ask": top.ask_price,
         "book": {"bids": depth.bids, "asks": depth.asks},
         "standings": standings,
-        "trades": [asdict(t) for t in list(exchange.recent_trades)[:20]],
+        "trades": [asdict(t) for t in exchange.recent_trades],
     }
 
 

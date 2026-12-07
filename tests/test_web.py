@@ -55,11 +55,12 @@ class TestSnapshot:
         ]
         assert sum(r["pnl"] for r in s["standings"]) == 0
 
-    def test_connected_flag_comes_from_server_when_given(self) -> None:
+    def test_connected_flag_matches_the_exchange_accounts(self) -> None:
+        """Same source as the CLI leaderboard and results.json, so they can't disagree."""
         ex = busy_exchange()
-        server = ExchangeServer(ex)
-        # No live connections on this server object: everyone shows as disconnected.
-        assert all(not r["connected"] for r in snapshot(ex, server)["standings"])
+        ex.disconnect("bob")
+        rows = {r["name"]: r["connected"] for r in snapshot(ex, ExchangeServer(ex))["standings"]}
+        assert rows == {"alice": True, "bob": False}
 
     def test_empty_exchange(self) -> None:
         s = snapshot(Exchange())

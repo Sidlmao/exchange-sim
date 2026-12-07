@@ -31,7 +31,7 @@ wrong first, written up in [DECISIONS.md](DECISIONS.md).
                                     │ MatchingEngine   order book, price-time        │
                                     │                  matching (pure, deterministic)│
                                     │                                                │
-  browser ◀── polls /api/state ──── │ FastAPI app      reads Exchange directly       │
+  browser ◀── polls api/state ──── │ FastAPI app      reads Exchange directly       │
                                     └────────────────────────────────────────────────┘
 ```
 

@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from exsim.engine.types import Side
-from exsim.protocol.framing import FrameError
+from exsim.protocol.framing import FrameError, PayloadError
 from exsim.protocol.messages import (
     Ack,
     BookUpdate,
@@ -294,7 +294,7 @@ class Bot:
             while True:
                 try:
                     message = await client.recv()
-                except MessageError as exc:
+                except (MessageError, PayloadError) as exc:
                     log.warning("%s: ignoring malformed server message: %s", self.name, exc)
                     continue
                 if message is None:

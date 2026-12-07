@@ -492,7 +492,7 @@ State updates (position, book) happen *before* the callback, so they are never s
 | Bot | Signal | Orders | Role in the market |
 |---|---|---|---|
 | `random` | Private belief: Gaussian random walk with a 5% per-tick pull toward the mark | Small limit orders near belief (biased to cross), 30% market orders; cancels its own orders that a new one would cross | Noise flow; its drifting belief makes trends for others to find |
-| `market_maker` | Last trade, shifted by `0.1` tick per unit of inventory | Two-sided quotes, 2 ticks each side of center, requoted on change and after fills | Liquidity; inventory skew pulls it back toward flat |
+| `market_maker` | Last trade, shifted by `0.1` tick per unit of inventory | Two-sided quotes, 2 ticks each side of center, requoted on its timer when the center moves, topped up when partly filled | Liquidity; inventory skew pulls it back toward flat |
 | `momentum` | Fast (5) vs slow (20) moving average of trade prices | Market orders toward a target of ±30 | Trend follower |
 | `mean_reversion` | Deviation of last trade from an EMA (α = 0.05) | Passive limit at the touch, target `-4 × deviation`, capped at ±40; left alone while unchanged, to keep queue priority | Fades moves; earns the spread when right |
 
@@ -646,7 +646,7 @@ would need separate users or containers.
 ### D26. FastAPI on the exchange's own event loop; the page polls a JSON endpoint
 
 **Chosen:** the leaderboard is a FastAPI app served by uvicorn *as a task on the exchange
-server's event loop*. `GET /api/state` builds a snapshot straight from the `Exchange`
+server's event loop*. `GET /<key>/api/state` builds a snapshot straight from the `Exchange`
 object (standings, top-10 depth, last 20 trades, mark, session state); one static HTML
 page fetches it every 500 ms and re-renders with plain DOM calls.
 

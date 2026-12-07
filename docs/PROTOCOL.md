@@ -123,7 +123,7 @@ current mark, or it is rejected with `invalid_price`.
 | `position_limit` | if all your resting orders on that side plus this one filled, \|position\| would exceed the limit |
 | `max_open_orders` | too many resting orders |
 | `slow_consumer` | reserved: a client that stops reading until its outbound queue fills is disconnected *without* an `error` frame (it is not reading, so it could not receive one), and its orders are cancelled immediately |
-| `invalid_price` | limit price more than `price_band` ticks away from the current mark (see below) |
+| `invalid_price` | limit price more than `price_band` ticks away from the current mark (see "Price band and mark price" above) |
 | `invalid_quantity` | engine-level value check; unreachable in practice because schema validation rejects these values first |
 | `server_full` | too many connections, evicted while waiting to send `hello`, or no more accounts can be created (error) |
 

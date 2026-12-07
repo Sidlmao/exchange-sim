@@ -82,7 +82,9 @@ the p99.9 tail is not collection pauses.
 End to end over localhost TCP: framing, JSON parsing, schema validation, risk checks,
 matching, building replies, and market data fan-out to every client.
 
-**Setup.** The exchange runs in its own process, exactly as in a competition. Each client
+**Setup.** The exchange runs in its own process, as in a competition, but with limits
+raised so they don't interfere: position limit 10^9, 10^6 open orders, and a
+1,000,000-frame outbound buffer per client (defaults: 100, 50 and 10,000). Each client
 is a separate process, so client-side parsing never competes with the server's event loop.
 Clients authenticate, wait at a shared barrier, then each sends new limit orders (priced
 around the mid, so some trade) alternating with cancels of one of its own older orders.

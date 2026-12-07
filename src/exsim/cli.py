@@ -189,6 +189,9 @@ def _print_result(result: CompetitionResult, log_dir: Path | None) -> None:
     say()
     say(f"{result.total_trades} trades, {result.messages_in} messages in {result.duration:.1f}s")
     say(result.consistency.describe())
+    for s in result.standings:
+        if not s.connected:
+            say(f"warning: bot {s.name} had disconnected before the close")
     for b in result.bots:
         if not b.ever_connected or b.exit_code != 0:
             say(f"warning: bot {b.name} connected={b.ever_connected} exit_code={b.exit_code}")
@@ -407,7 +410,7 @@ def main(argv: list[str] | None = None) -> None:
 
     args, rest = parser.parse_known_args(argv)
     if args.command == "bot":
-        from exsim.bots.__main__ import main as bot_main  # noqa: PLC0415
+        from exsim.bots.launch import main as bot_main  # noqa: PLC0415
 
         bot_main(rest, prog="exsim bot")
         return

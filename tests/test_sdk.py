@@ -13,7 +13,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from exsim.bots import BOTS, MarketMaker, MeanReversion, Momentum, RandomTrader
-from exsim.bots.__main__ import load_bot_class, make_bot
+from exsim.bots.launch import load_bot_class, make_bot
 from exsim.engine import CancelReason, OrderType, Side
 from exsim.protocol.messages import (
     Ack,

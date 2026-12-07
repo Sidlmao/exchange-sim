@@ -7,9 +7,6 @@ from dataclasses import dataclass
 
 from exsim.server.exchange import Standing
 
-TICK_DOLLARS = 0.01
-"""Dollar value of one price tick. Prices are integer cents."""
-
 
 def dollars(ticks: int) -> str:
     """Format an amount in ticks (cents) as dollars, e.g. ``-1234`` -> ``-$12.34``."""

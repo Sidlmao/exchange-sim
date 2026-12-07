@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from exsim.bots import BOTS
-from exsim.bots.__main__ import TOKEN_ENV
+from exsim.bots.launch import TOKEN_ENV
 from exsim.competition.leaderboard import ConsistencyReport, check_consistency
 from exsim.protocol.messages import NAME_PATTERN
 from exsim.server.exchange import Exchange, ExchangeConfig, Standing
