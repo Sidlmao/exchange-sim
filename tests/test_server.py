@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import socket
 import struct
 from collections.abc import AsyncIterator
 from typing import Any
@@ -18,6 +19,7 @@ from exsim.server.exchange import Exchange, ExchangeConfig
 from exsim.server.server import ClientConnection, ExchangeServer, ServerConfig
 
 TIMEOUT = 2.0
+SMALL_BUFFER = 8192
 
 
 class RawClient:
@@ -31,9 +33,31 @@ class RawClient:
         reader, writer = await asyncio.open_connection("127.0.0.1", port, limit=limit)
         return cls(reader, writer)
 
+    @classmethod
+    async def connect_stalled(cls, srv: ExchangeServer, name: str) -> RawClient:
+        """Log in as ``name`` with tiny buffers everywhere, for a client that stops reading.
+
+        Kernel socket buffers are pinned on both ends: Linux otherwise grows them to several
+        MB on loopback, so backpressure would reach the server only after a flood whose size
+        depends on the OS (macOS's defaults are small, which hid this).
+        """
+        sock = socket.socket()
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, SMALL_BUFFER)  # before connect
+        sock.setblocking(False)
+        await asyncio.get_running_loop().sock_connect(sock, ("127.0.0.1", srv.port))
+        reader, writer = await asyncio.open_connection(sock=sock, limit=1024)
+        self = cls(reader, writer)
+        await self.hello(name)
+        server_side = srv._by_name[name].writer.get_extra_info("socket")
+        server_side.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SMALL_BUFFER)
+        return self
+
     async def send(self, payload: dict[str, Any]) -> None:
         self.writer.write(encode_frame(payload))
         await self.writer.drain()
+        # drain() returns without yielding unless the transport is backed up, so a loop of
+        # sends could otherwise finish before the server (same event loop) runs at all.
+        await asyncio.sleep(0)
 
     async def recv(self) -> dict[str, Any] | None:
         return await asyncio.wait_for(read_frame(self.reader), TIMEOUT)
@@ -299,10 +323,7 @@ class TestSlowConsumer:
         await srv.start()
         srv.open_session()
         try:
-            # A tiny StreamReader limit makes the client stop reading from its socket early,
-            # so backpressure reaches the server after a modest number of frames.
-            slow = await RawClient.connect(srv.port, limit=1024)
-            await slow.hello("slow")
+            slow = await RawClient.connect_stalled(srv, "slow")
             await slow.order(1, "sell", 5, 150)
             await wait_until(lambda: ex.engine.open_quantity("slow", Side.SELL) == 5)
             a, b = await client(srv, "a"), await client(srv, "b")
@@ -343,8 +364,7 @@ class TestSlowConsumer:
         await srv.start()
         srv.open_session()
         try:
-            victim = await RawClient.connect(srv.port, limit=1024)
-            await victim.hello("victim")  # ...and then stops reading for a while
+            victim = await RawClient.connect_stalled(srv, "victim")
             victim_conn = srv._by_name["victim"]
             flooder = await client(srv, "flooder")
 
@@ -554,8 +574,7 @@ class TestShutdown:
         srv = ExchangeServer(ex, ServerConfig(port=0, close_timeout=0.2))
         await srv.start()
         srv.open_session()
-        stuck = await RawClient.connect(srv.port, limit=1024)
-        await stuck.hello("stuck")
+        stuck = await RawClient.connect_stalled(srv, "stuck")
         fast = await client(srv, "fast")
 
         async def drain_fast() -> None:
@@ -773,12 +792,12 @@ class TestFifthReviewRegressions:
         ex = Exchange(
             ExchangeConfig(reference_price=100, max_open_orders=10**6, position_limit=10**6)
         )
-        srv = ExchangeServer(ex, ServerConfig(port=0))
+        # A long close_timeout, so the graceful-close fallback can't do the abort's job.
+        srv = ExchangeServer(ex, ServerConfig(port=0, close_timeout=30))
         await srv.start()
         srv.open_session()
         try:
-            slow = await RawClient.connect(srv.port, limit=1024)
-            await slow.hello("slow")
+            slow = await RawClient.connect_stalled(srv, "slow")
             conn = srv._by_name["slow"]
             a, b = await client(srv, "a"), await client(srv, "b")
 
